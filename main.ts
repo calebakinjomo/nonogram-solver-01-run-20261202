@@ -9,12 +9,23 @@
 //      empty with propagation; a contradiction on one side fixes the cell to
 //      the other side (adopting everything that side forced), and cells both
 //      trials agree on are fixed too. Repeats until a full pass moves nothing.
+//      Probing runs IN PLACE: each trial reuses the state's own grid and
+//      preallocated save buffers instead of forking a fresh state, so a
+//      trial allocates nothing and the trial budget buys far more search.
 //   3. Depth-first search with consensus probing at every node, branching on
 //      the first unknown cell of the line with the fewest unknown cells.
 //      Deterministic order throughout.
 //   Work is budgeted by nodes and probe trials, never by the wall clock, so
 //   two runs on the same input write byte-identical output. Every instance
 //   always gets a full, well-formed grid written, solved or not.
+//
+//   Budgets (reviser change, 2026-12-02): the probe-trial budget is what
+//   starves productive medium (40-50) searches — the shared trial cap ran
+//   out mid-search and deeper nodes lost probing entirely, so a medium
+//   puzzle that solves in 25 nodes / ~130k trials (fresh5 i005) failed at
+//   the old 80k cap. The medium tier now gets 400k trials; smalls and the
+//   60-70s are unchanged (the big ones' probing fixes almost nothing, so
+//   extra trials there would only burn wall time).
 //
 // Usage (the grader's way):
 //   MAKEFUN_INPUT_DIR=<dir> MAKEFUN_OUTPUT_DIR=<dir> node main.ts
@@ -170,6 +181,10 @@ function makeState(w, h, rowClues, colClues) {
     rowInQ: new Uint8Array(h), colInQ: new Uint8Array(w),
     lineBuf: new Int8Array(maxLen),
     scratch: makeScratch(maxLen, maxBlocks),
+    // In-place probing buffers (reused across trials; no per-trial allocation).
+    bufSave: new Int8Array(w * h),
+    bufA: new Int8Array(w * h),
+    bufB: new Int8Array(w * h),
   };
 }
 
@@ -281,8 +296,14 @@ function countUnknowns(st) {
 // propagation. A contradiction on one side fixes the cell to the other side
 // (adopting everything that side forced); cells both trials agree on are
 // fixed too. Repeats until a full pass moves nothing.
-// budget: { trials, maxTrials } counts forked propagations.
+// budget: { trials, maxTrials } counts trial propagations.
 // Returns 'solved' | 'stuck' | 'contradiction'.
+//
+// Each trial runs IN PLACE in this state's own grid: the grid is saved to
+// bufSave, the trial value is set and propagated, the resulting grid is
+// kept in bufA/bufB when the trial is consistent, and the saved grid is
+// restored. No state is forked and nothing is allocated per trial, so the
+// trial budget buys far more search than the forking version did.
 // ---------------------------------------------------------------------------
 function probeAll(st, budget) {
   if (!propagate(st)) return 'contradiction';
@@ -296,38 +317,45 @@ function probeAll(st, budget) {
         if (budget.trials >= budget.maxTrials) return 'stuck';
         const r = (idx / w) | 0;
         const c = idx % w;
-        const t1 = forkState(st);
-        setCell(t1, r, c, FILLED);
+        st.bufSave.set(st.grid);
+        setCell(st, r, c, FILLED);
         budget.trials++;
-        const ok1 = propagate(t1);
-        if (ok1 && isSolved(t1)) {
-          st.grid.set(t1.grid);
+        const ok1 = propagate(st);
+        const solved1 = ok1 && isSolved(st);
+        if (ok1) st.bufA.set(st.grid);
+        st.grid.set(st.bufSave);
+        clearQueues(st);
+        setCell(st, r, c, EMPTY);
+        budget.trials++;
+        const ok2 = propagate(st);
+        const solved2 = ok2 && isSolved(st);
+        if (ok2) st.bufB.set(st.grid);
+        st.grid.set(st.bufSave);
+        clearQueues(st);
+        if (solved1) {
+          st.grid.set(st.bufA);
           clearQueues(st);
           return 'solved';
         }
-        const t2 = forkState(st);
-        setCell(t2, r, c, EMPTY);
-        budget.trials++;
-        const ok2 = propagate(t2);
-        if (ok2 && isSolved(t2)) {
-          st.grid.set(t2.grid);
+        if (solved2) {
+          st.grid.set(st.bufB);
           clearQueues(st);
           return 'solved';
         }
         if (!ok1 && !ok2) return 'contradiction';
         if (!ok1) {
-          st.grid.set(t2.grid);
+          st.grid.set(st.bufB);
           clearQueues(st);
           moved = true;
         } else if (!ok2) {
-          st.grid.set(t1.grid);
+          st.grid.set(st.bufA);
           clearQueues(st);
           moved = true;
         } else {
           let changed = false;
           for (let i = 0; i < w * h; i++) {
-            if (st.grid[i] === UNKNOWN && t1.grid[i] !== UNKNOWN && t1.grid[i] === t2.grid[i]) {
-              st.grid[i] = t1.grid[i];
+            if (st.grid[i] === UNKNOWN && st.bufA[i] !== UNKNOWN && st.bufA[i] === st.bufB[i]) {
+              st.grid[i] = st.bufA[i];
               markRowDirty(st, (i / w) | 0);
               markColDirty(st, i % w);
               changed = true;
@@ -408,9 +436,15 @@ function dfs(st, budget) {
 // Budgets by cell count: small puzzles are cheap, the 60-70s get the bulk.
 // The shared wall is 60 s; these caps keep the whole run far inside it
 // while a pathological puzzle cannot eat the set.
+// Reviser note (2026-12-02): the medium tier's probe-trial cap is 400k,
+// not 80k — the shared trial budget was starving productive medium
+// searches (a medium that solves in 25 nodes / ~130k trials failed at the
+// old cap because deeper nodes lost probing entirely). Smalls and the
+// 60-70s are unchanged: the big ones' probing fixes almost nothing, so
+// extra trials there would only burn wall time.
 function budgetsFor(cells) {
   if (cells <= 800) return { maxNodes: 200, maxTrials: 4000 };
-  if (cells <= 2600) return { maxNodes: 2000, maxTrials: 80000 };
+  if (cells <= 2600) return { maxNodes: 2000, maxTrials: 400000 };
   return { maxNodes: 800, maxTrials: 20000 };
 }
 
